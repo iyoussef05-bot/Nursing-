@@ -1,13 +1,11 @@
 import { firebaseConfig, ADMIN_ID, EMAIL_DOMAIN } from "./firebase-config.js";
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, updatePassword } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getAuth, signInWithEmailAndPassword, signInAnonymously, signOut, onAuthStateChanged, updatePassword } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where, writeBatch, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
-const secondary = initializeApp(firebaseConfig, "secondary");
-const secAuth = getAuth(secondary);
 
 const DIFFS = ["Easy", "Medium", "Hard"];
 const DIFF_AR = { Easy: "سهل", Medium: "متوسط", Hard: "صعب" };
@@ -20,7 +18,7 @@ const view = (it, lang) => (lang === "ar" && it.ar) ? it.ar : it;
 const emailOf = id => `${String(id).trim().toLowerCase()}@${EMAIL_DOMAIN}`;
 
 const S = { user: null, tab: "results", exam: null, loginErr: "", selExam: "",
-  users: [], questions: {}, exams: [], attempts: {}, nurseList: [] };
+  users: [], roster: [], codes: {}, questions: {}, exams: [], attempts: {}, nurseList: [], pendingEmp: null };
 
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -69,6 +67,20 @@ onAuthStateChanged(auth, async u => {
   busy("جاري التحميل…");
   try {
     const ref = doc(db, "users", u.uid);
+    if (u.isAnonymous) {
+      if (S.pendingEmp) {
+        const emp = S.pendingEmp; S.pendingEmp = null;
+        const r = await getDoc(doc(db, "roster", emp));
+        if (!r.exists()) { S.loginErr = "الرقم الوظيفي غير مسجل. راجع مسؤول التدريب."; await signOut(auth); return; }
+        const R = r.data();
+        if (R.active === false) { S.loginErr = "هذا الحساب موقوف. راجع مسؤول التدريب."; await signOut(auth); return; }
+        await setDoc(ref, { empId: emp, name: R.name, unit: R.unit, role: "nurse" });
+      }
+      const ns = await getDoc(ref);
+      if (!ns.exists()) { await signOut(auth); return; }
+      S.user = { uid: u.uid, ...ns.data() };
+      await loadNurse(); render(); return;
+    }
     let snap = await getDoc(ref);
     if (!snap.exists() && u.email === emailOf(ADMIN_ID)) {
       await setDoc(ref, { empId: String(ADMIN_ID), name: "مسؤول التدريب", unit: "Nursing Education", role: "admin", active: true });
@@ -85,7 +97,7 @@ onAuthStateChanged(auth, async u => {
 
 function render() {
   $("#logout").hidden = !S.user;
-  $("#pwbtn").hidden = !S.user || !!S.exam;
+  $("#pwbtn").hidden = !S.user || !!S.exam || S.user.role !== "admin";
   $("#who").textContent = S.user ? `${S.user.name} · ${S.user.empId}` : "تدريب وتقييم ومتابعة";
   if (!S.user) return renderLogin();
   if (S.exam) return renderExam();
@@ -98,15 +110,32 @@ function renderLogin() {
     <h1>تسجيل الدخول</h1>
     <form id="lf" style="display:grid;gap:12px">
       <label for="uid">الرقم الوظيفي<input id="uid" inputmode="numeric" autocomplete="username" required></label>
-      <label for="pw">كلمة المرور<input id="pw" type="password" autocomplete="current-password" required></label>
+      <label for="pw" id="pwl" style="display:none">كلمة مرور المسؤول<input id="pw" type="password" autocomplete="current-password"></label>
       <p class="small" id="lerr" style="color:var(--bad);margin:0">${esc(S.loginErr)}</p>
       <button class="btn primary block" id="lb">دخول</button>
     </form>
   </section>`;
+  const isAdminId = () => $("#uid").value.trim().toLowerCase() === String(ADMIN_ID).toLowerCase();
+  $("#uid").oninput = () => { $("#pwl").style.display = isAdminId() ? "" : "none"; };
   $("#lf").onsubmit = async e => {
-    e.preventDefault(); $("#lb").disabled = true; S.loginErr = "";
-    try { await signInWithEmailAndPassword(auth, emailOf($("#uid").value), $("#pw").value); }
-    catch (err) { $("#lerr").textContent = errText(err); $("#lb").disabled = false; }
+    e.preventDefault(); S.loginErr = ""; $("#lerr").textContent = "";
+    const id = $("#uid").value.trim();
+    if (!id) return;
+    $("#lb").disabled = true;
+    try {
+      if (isAdminId()) {
+        if (!$("#pw").value) { $("#pwl").style.display = ""; $("#lb").disabled = false; return; }
+        await signInWithEmailAndPassword(auth, emailOf(id), $("#pw").value);
+      } else {
+        if (auth.currentUser) await signOut(auth);
+        S.pendingEmp = id;
+        await signInAnonymously(auth);
+      }
+    } catch (err) {
+      S.pendingEmp = null;
+      $("#lerr").textContent = String(err.code).includes("admin-restricted") || String(err.code).includes("operation-not-allowed") ? "الدخول بالرقم الوظيفي غير مفعّل في Firebase بعد. راجع المسؤول." : errText(err);
+      $("#lb").disabled = false;
+    }
   };
 }
 $("#logout").onclick = async () => { if (S.exam) { toast("أنهِ الامتحان أولاً"); return; } S.loginErr = ""; await signOut(auth); };
@@ -163,13 +192,18 @@ function preExam({ e, a }) {
     <li>الخروج من التطبيق أثناء الامتحان يُسجَّل ويظهر للمسؤول.</li>
     <li>تأكد أن الإنترنت متصل قبل البدء.</li>
    </ul>
+   ${e.requireCode ? `<label for="ecode">كود الامتحان (ستجده معروضاً في القاعة)<input id="ecode" inputmode="numeric" autocomplete="off" maxlength="6"></label>` : ""}
    <div class="row"><button class="btn primary grow" id="go">ابدأ الامتحان الآن</button><button class="btn" id="back">رجوع</button></div></section>`;
   $("#back").onclick = render;
   $("#go").onclick = async () => {
+    const code = e.requireCode ? ($("#ecode").value || "").trim() : "";
+    if (e.requireCode && !code) { toast("اكتب كود الامتحان الموجود في القاعة"); $("#ecode").focus(); return; }
     $("#go").disabled = true;
     const ref = doc(db, "attempts", a.id);
-    try { await updateDoc(ref, { status: "in-progress", started: serverTimestamp() }); }
-    catch (err) { toast(errText(err)); $("#go").disabled = false; return; }
+    const upd = { status: "in-progress", started: serverTimestamp() };
+    if (e.requireCode) upd.code = code;
+    try { await updateDoc(ref, upd); }
+    catch (err) { toast(String(err.code).includes("permission-denied") ? "الكود غير صحيح، أو الامتحان مقفول" : errText(err)); $("#go").disabled = false; return; }
     S.exam = { ref, a, e, i: 0, answers: [], sel: null, left: e.sec, tabs: 0, timer: null, sending: false };
     render();
   };
@@ -258,14 +292,22 @@ function showReview(a, e, back, adminView) {
 
 /* ---------- admin data ---------- */
 async function loadAdmin() {
-  const [u, q, e] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "questions")), getDocs(collection(db, "exams"))]);
+  const [u, q, e, r, sc] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "questions")), getDocs(collection(db, "exams")), getDocs(collection(db, "roster")), getDocs(collection(db, "examSecrets"))]);
   S.users = u.docs.map(d => ({ uid: d.id, ...d.data() }));
+  S.roster = r.docs.map(d => ({ id: d.id, ...d.data() }));
+  S.codes = Object.fromEntries(sc.docs.map(d => [d.id, d.data().code]));
+  if (!S.roster.length) { // one-time move of nurses created with the old password method
+    const seen = new Set(), old = [];
+    S.users.filter(x => x.role === "nurse" && x.empId).forEach(x => { if (!seen.has(String(x.empId))) { seen.add(String(x.empId)); old.push({ empId: String(x.empId), name: x.name, unit: x.unit, active: x.active !== false }); } });
+    if (old.length) { await commitBatches(old.map(o => b => b.set(doc(db, "roster", o.empId), o))); S.roster = old.map(o => ({ id: o.empId, ...o })); }
+  }
   S.questions = Object.fromEntries(q.docs.map(d => [d.id, d.data()]));
   S.exams = e.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => String(b.created).localeCompare(String(a.created)));
   S.attempts = {};
   if (!S.selExam && S.exams[0]) S.selExam = S.exams[0].id;
 }
-const nurses = () => S.users.filter(u => u.role === "nurse");
+const nurses = () => S.roster;
+const newCode = () => String(Math.floor(1000 + Math.random() * 9000));
 const examById = id => S.exams.find(e => e.id === id);
 async function loadAttempts(eid, force) {
   if (!eid) return [];
@@ -417,6 +459,8 @@ function aExams() {
   const units = [...new Set(nurses().map(u => u.unit))].sort();
   $("#pane").innerHTML = `<section class="card"><h2>الامتحانات</h2>
    ${S.exams.map(e => `<div class="exam-item" style="flex-wrap:wrap"><div class="grow"><b>${esc(e.title)}</b><div class="muted small">${e.picks.reduce((s, p) => s + p.n, 0)} سؤال · ${e.sec} ث/سؤال · ${e.units?.length ? esc(e.units.join("، ")) : "كل الوحدات"}</div></div>
+     ${S.codes[e.id] ? `<span class="pill" style="font-size:15px;letter-spacing:2px">كود: ${esc(S.codes[e.id])}</span>` : ""}
+     <button class="btn sm" data-code="${e.id}">${S.codes[e.id] ? "كود جديد" : "إضافة كود"}</button>
      <button class="btn sm" data-open="${e.id}">${e.open ? "إغلاق" : "فتح"}</button>
      <button class="btn sm ${e.released ? "" : "primary"}" data-rel="${e.id}">${e.released ? "إخفاء النتائج" : "إعلان النتائج"}</button></div>`).join("") || `<p class="muted">لا توجد امتحانات بعد.</p>`}
   </section>
@@ -424,6 +468,7 @@ function aExams() {
    ${all.length ? `
    <label for="et">اسم الامتحان<input id="et" placeholder="مثال: التعليم المستمر - ديسمبر"></label>
    <label for="es">ثواني لكل سؤال<input id="es" type="number" min="15" value="60"></label>
+   <label style="display:flex;gap:8px;align-items:center;color:var(--ink)" for="ereq"><input type="checkbox" id="ereq" checked style="width:auto">يتطلب كود دخول (تعرضه في القاعة يوم الامتحان)</label>
    <fieldset style="border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-wrap:wrap;gap:10px"><legend class="small muted">الوحدات المستهدفة (بدون اختيار = الكل)</legend>
     ${units.map((u, i) => `<label style="display:flex;gap:6px;align-items:center;color:var(--ink)" for="u${i}"><input type="checkbox" id="u${i}" data-unit="${esc(u)}" style="width:auto">${esc(u)}</label>`).join("") || `<span class="muted small">أضف ممرضين أولاً</span>`}</fieldset>
    <div class="grid3 small"><span class="muted">الموضوع</span>${DIFFS.map(d => `<span class="muted" style="text-align:center">${DIFF_AR[d]}</span>`).join("")}
@@ -432,6 +477,12 @@ function aExams() {
    <p class="small muted" style="margin:0" id="esum">اختر عدد الأسئلة من كل موضوع وصعوبة. كل ممرض سيحصل على أسئلة مختلفة من نفس التوزيع.</p>
    <button class="btn primary" id="ec">إنشاء الامتحان وتوزيعه</button>` : `<p class="muted" style="margin:0">ارفع بنك الأسئلة أولاً من تبويب "بنك الأسئلة".</p>`}
   </section>`;
+  $$("[data-code]").forEach(b => b.onclick = async () => {
+    const e = examById(b.dataset.code), c = newCode();
+    try { await setDoc(doc(db, "examSecrets", e.id), { code: c }); await updateDoc(doc(db, "exams", e.id), { requireCode: true }); S.codes[e.id] = c; e.requireCode = true; toast(`كود الامتحان: ${c}`); }
+    catch (err) { toast(errText(err)); }
+    aExams();
+  });
   $$("[data-open]").forEach(b => b.onclick = async () => { const e = examById(b.dataset.open); try { await updateDoc(doc(db, "exams", e.id), { open: !e.open }); e.open = !e.open; } catch (err) { toast(errText(err)); } aExams(); });
   $$("[data-rel]").forEach(b => b.onclick = async () => {
     const e = examById(b.dataset.rel); b.disabled = true;
@@ -449,76 +500,69 @@ function aExams() {
     if (!title || !n || bad) { toast(!title ? "اكتب اسم الامتحان" : !n ? "اختر أسئلة" : "راجع الأعداد"); return; }
     const picks = []; $$("[data-t]").forEach(i => { if (+i.value > 0) picks.push({ topic: topics[+i.dataset.t], diff: i.dataset.d, n: +i.value }); });
     const unitsSel = [...$$("[data-unit]")].filter(c => c.checked).map(c => c.dataset.unit);
-    const e = { title, picks, sec: Math.max(15, +$("#es").value || 60), open: true, released: false, units: unitsSel, created: new Date().toISOString() };
+    const req = $("#ereq").checked;
+    const e = { title, picks, sec: Math.max(15, +$("#es").value || 60), open: true, released: false, units: unitsSel, requireCode: req, created: new Date().toISOString() };
     const id = "E" + Date.now();
     $("#ec").disabled = true; $("#esum").textContent = "جاري الإنشاء والتوزيع…";
     try {
+      let c = "";
+      if (req) { c = newCode(); await setDoc(doc(db, "examSecrets", id), { code: c }); S.codes[id] = c; }
       await setDoc(doc(db, "exams", id), e); S.exams.unshift({ id, ...e }); S.attempts[id] = [];
       const cnt = await distribute({ id, ...e });
-      S.selExam = id; toast(`تم إنشاء الامتحان وتوزيعه على ${cnt} ممرض`); S.tab = "results"; renderAdmin();
+      S.selExam = id; toast(`تم إنشاء الامتحان وتوزيعه على ${cnt} ممرض${c ? ` · كود الدخول: ${c}` : ""}`, 6000); S.tab = "exams"; renderAdmin();
     } catch (err) { toast(errText(err)); $("#ec").disabled = false; }
   };
 }
 
 function aUsers() {
-  const N = nurses().sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || String(a.name).localeCompare(String(b.name)));
+  const N = nurses().slice().sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || String(a.name).localeCompare(String(b.name)));
   $("#pane").innerHTML = `<section class="card"><h2>إضافة ممرضين من Excel</h2>
-   <p class="small muted" style="margin:0">ملف فيه 4 أعمدة بالترتيب: الرقم الوظيفي، الاسم، الوحدة، كلمة المرور (6 أحرف على الأقل). الصف الأول عناوين. الممرض الموجود بالفعل يتم تحديث اسمه ووحدته فقط.</p>
+   <p class="small muted" style="margin:0">ملف فيه 3 أعمدة بالترتيب: الرقم الوظيفي، الاسم، الوحدة. الصف الأول عناوين. لو فيه عمود رابع (كلمة مرور قديمة) هيتم تجاهله. الممرض الموجود يتم تحديث اسمه ووحدته.</p>
    <input type="file" id="uf" accept=".xlsx,.xls,.csv">
-   <p class="small muted" style="margin:0">Firebase يسمح بإنشاء 100 حساب في الساعة. لو العدد أكبر، ارفع نفس الملف مرة ثانية بعد ساعة وسيكمل من حيث توقف.</p>
    <div id="ulog" class="small"></div></section>
   <section class="card"><h2>إضافة ممرض واحد</h2>
    <div class="row"><label class="grow" for="n1">الرقم الوظيفي<input id="n1" inputmode="numeric"></label><label class="grow" for="n2">الاسم<input id="n2"></label></div>
-   <div class="row"><label class="grow" for="n3">الوحدة<input id="n3"></label><label class="grow" for="n4">كلمة المرور<input id="n4"></label></div>
+   <label for="n3">الوحدة<input id="n3"></label>
    <button class="btn primary" id="nadd">إضافة</button></section>
-  <section class="card"><h2>الممرضين (${N.length})</h2><div class="tablewrap"><table><thead><tr><th>الرقم</th><th>الاسم</th><th>الوحدة</th><th>الحالة</th><th></th></tr></thead><tbody>
+  <section class="card"><h2>الممرضين (${N.length})</h2>
+   <p class="small muted" style="margin:0">الممرض بيدخل بالرقم الوظيفي فقط، والامتحان بيفتح بكود تعرضه في القاعة.</p>
+   <div class="tablewrap"><table><thead><tr><th>الرقم</th><th>الاسم</th><th>الوحدة</th><th>الحالة</th><th></th></tr></thead><tbody>
    ${N.map(u => `<tr><td>${esc(u.empId)}</td><td>${esc(u.name)}</td><td>${esc(u.unit)}</td><td>${u.active === false ? `<span class="pill bad">موقوف</span>` : `<span class="pill good">نشط</span>`}</td>
-     <td><button class="btn sm" data-act="${u.uid}">${u.active === false ? "تفعيل" : "إيقاف"}</button> <button class="btn sm danger" data-del="${u.uid}">حذف</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted">لا يوجد ممرضون بعد.</td></tr>`}
-   </tbody></table></div>
-   <p class="small muted" style="margin:0">نسي ممرض كلمة المرور؟ احذف حسابه من Firebase (Authentication ← Users)، ثم احذفه من هنا، ثم أضفه من جديد بكلمة مرور جديدة. نتائجه السابقة تبقى كما هي.</p></section>`;
-  const log = m => { $("#ulog").innerHTML += `<div>${esc(m)}</div>`; };
-  async function addOne(id, name, unit, pass) {
-    id = String(id).trim(); name = String(name).trim(); unit = String(unit).trim(); pass = String(pass).trim();
-    if (!id || !name || !unit) return "skip";
-    if (String(id).toLowerCase() === String(ADMIN_ID).toLowerCase()) return "skip";
-    const ex = S.users.find(u => u.empId === id);
-    if (ex) { await updateDoc(doc(db, "users", ex.uid), { name, unit }); Object.assign(ex, { name, unit }); return "updated"; }
-    if (pass.length < 6) return "short";
-    const cred = await createUserWithEmailAndPassword(secAuth, emailOf(id), pass);
-    const p = { empId: id, name, unit, role: "nurse", active: true };
-    await setDoc(doc(db, "users", cred.user.uid), p); await signOut(secAuth);
-    S.users.push({ uid: cred.user.uid, ...p }); return "created";
+     <td><button class="btn sm" data-act="${esc(u.empId)}">${u.active === false ? "تفعيل" : "إيقاف"}</button> <button class="btn sm danger" data-del="${esc(u.empId)}">حذف</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted">لا يوجد ممرضون بعد.</td></tr>`}
+   </tbody></table></div></section>`;
+  const clean = v => String(v ?? "").trim().replace(/\.0$/, "");
+  function rowOp(id, name, unit) {
+    id = clean(id); name = String(name ?? "").trim(); unit = String(unit ?? "").trim();
+    if (!id || !name || !unit || /[\/.#\[\]]/.test(id) || id.toLowerCase() === String(ADMIN_ID).toLowerCase()) return null;
+    const ex = S.roster.find(x => x.empId === id);
+    const rec = { empId: id, name, unit, active: ex ? ex.active !== false : true };
+    return { rec, ex };
   }
+  function applyLocal(list) { list.forEach(({ rec, ex }) => { if (ex) Object.assign(ex, rec); else S.roster.push({ id: rec.empId, ...rec }); }); }
   $("#uf").onchange = async ev => {
     const f = ev.target.files[0]; if (!f) return;
-    $("#ulog").innerHTML = "";
-    let rows; try { rows = await readSheet(f); } catch (err) { log("تعذر قراءة الملف"); return; }
-    if (rows.length && !/^\d/.test(String(rows[0][0]).trim())) rows = rows.slice(1);
-    rows = rows.filter(r => String(r[0]).trim());
-    const c = { created: 0, updated: 0, skip: 0, short: 0 }; const bad = [];
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      $("#ulog").dataset.p = `${i + 1}/${rows.length}`; log(`(${i + 1}/${rows.length}) ${r[0]}`);
-      try { const res = await addOne(r[0], r[1], r[2], r[3]); c[res]++; if (res === "short") bad.push(`${r[0]}: كلمة مرور أقل من 6`); }
-      catch (err) {
-        if (String(err.code).includes("too-many-requests")) { log("وصلت للحد المسموح (100 حساب/ساعة). ارفع نفس الملف بعد ساعة لإكمال الباقي."); break; }
-        if (String(err.code).includes("email-already-in-use")) bad.push(`${r[0]}: الحساب موجود في Firebase بدون بيانات. احذفه من Authentication وأعد الرفع`);
-        else bad.push(`${r[0]}: ${errText(err)}`);
-      }
-    }
-    $("#ulog").innerHTML = `<p class="hint" style="margin:0">جديد: ${c.created} · تم تحديثه: ${c.updated} · تم تخطيه: ${c.skip + c.short}</p>${bad.map(b => `<div style="color:var(--bad)">${esc(b)}</div>`).join("")}`;
-    setTimeout(() => { if (S.tab === "users") { const keep = $("#ulog").innerHTML; aUsers(); $("#ulog").innerHTML = keep; } }, 50);
+    $("#ulog").textContent = "جاري الرفع…";
+    let rows; try { rows = await readSheet(f); } catch (err) { $("#ulog").textContent = "تعذر قراءة الملف"; return; }
+    if (rows.length && !/^\d/.test(clean(rows[0][0]))) rows = rows.slice(1);
+    const seen = new Set(), list = []; let skipped = 0;
+    rows.filter(r => clean(r[0])).forEach(r => { const o = rowOp(r[0], r[1], r[2]); if (!o || seen.has(o.rec.empId)) { skipped++; return; } seen.add(o.rec.empId); list.push(o); });
+    try {
+      await commitBatches(list.map(({ rec }) => b => b.set(doc(db, "roster", rec.empId), rec)));
+      applyLocal(list);
+      const added = list.filter(x => !x.ex).length;
+      aUsers();
+      $("#ulog").innerHTML = `<p class="hint" style="margin:0">جديد: ${added} · تم تحديثه: ${list.length - added}${skipped ? ` · صفوف ناقصة تم تخطيها: ${skipped}` : ""}</p>`;
+    } catch (err) { $("#ulog").innerHTML = `<p class="warnbar">${esc(errText(err))}</p>`; }
   };
   $("#nadd").onclick = async () => {
-    $("#nadd").disabled = true;
-    try { const r = await addOne($("#n1").value, $("#n2").value, $("#n3").value, $("#n4").value);
-      toast({ created: "تمت الإضافة", updated: "تم تحديث البيانات", skip: "أكمل كل الخانات", short: "كلمة المرور 6 أحرف على الأقل" }[r]); if (r === "created" || r === "updated") aUsers(); }
-    catch (err) { toast(String(err.code).includes("email-already-in-use") ? "الرقم مسجل في Firebase. احذفه من Authentication أولاً" : errText(err)); }
-    $("#nadd").disabled = false;
+    const o = rowOp($("#n1").value, $("#n2").value, $("#n3").value);
+    if (!o) { toast("أكمل الرقم والاسم والوحدة"); return; }
+    try { await setDoc(doc(db, "roster", o.rec.empId), o.rec); applyLocal([o]); toast(o.ex ? "تم تحديث البيانات" : "تمت الإضافة"); aUsers(); }
+    catch (err) { toast(errText(err)); }
   };
-  $$("[data-act]").forEach(b => b.onclick = async () => { const u = S.users.find(x => x.uid === b.dataset.act); try { await updateDoc(doc(db, "users", u.uid), { active: u.active === false }); u.active = u.active === false; } catch (err) { toast(errText(err)); } aUsers(); });
-  $$("[data-del]").forEach(b => b.onclick = () => { const u = S.users.find(x => x.uid === b.dataset.del);
-    confirmBox(`حذف ${u.name} من التطبيق؟ لن يستطيع الدخول. نتائجه السابقة تبقى.`, async () => { try { await deleteDoc(doc(db, "users", u.uid)); S.users = S.users.filter(x => x.uid !== u.uid); } catch (err) { toast(errText(err)); } aUsers(); }); });
+  $$("[data-act]").forEach(b => b.onclick = async () => { const u = S.roster.find(x => x.empId === b.dataset.act); try { await updateDoc(doc(db, "roster", u.empId), { active: u.active === false }); u.active = u.active === false; } catch (err) { toast(errText(err)); } aUsers(); });
+  $$("[data-del]").forEach(b => b.onclick = () => { const u = S.roster.find(x => x.empId === b.dataset.del);
+    confirmBox(`حذف ${u.name} من القائمة؟ لن يستطيع الدخول. نتائجه السابقة تبقى.`, async () => { try { await deleteDoc(doc(db, "roster", u.empId)); S.roster = S.roster.filter(x => x.empId !== u.empId); } catch (err) { toast(errText(err)); } aUsers(); }); });
 }
 
 function aBank() {
